@@ -11,10 +11,9 @@ from peaq.utils import ExtrinsicBatch, wait_for_n_blocks
 from substrateinterface.base import ExtrinsicReceipt
 from substrateinterface.utils.hasher import blake2_256
 from tools.constants import WS_URL, ETH_URL, KP_GLOBAL_SUDO, TOKEN_NUM_BASE_DEV
-from tools.constants import BLOCK_GENERATE_TIME
+from tools.constants import BLOCK_GENERATE_TIME, UPGRADE_TIMEOUT, UPGRADE_WAIT_BLOCKS
 from tools.monkey.monkey_reorg_batch import _backtrace_blocks_by_extrinsic
 from tools.peaq_eth_utils import get_eth_chain_id, get_eth_info, sign_and_submit_evm_transaction
-from tools.constants import UPGRADE_TIMEOUT, UPGRADE_WAIT_BLOCKS
 from tools.runtime_upgrade import wait_relay_upgrade_block
 from tools.utils import batch_fund, exist_pallet
 
@@ -119,8 +118,13 @@ class TestSafeMode(unittest.TestCase):
 
     def tearDown(self):
         # Never leave the chain in safe mode or with paused calls for later tests.
-        if is_entered(self.substrate):
-            sudo(self.substrate, 'SafeMode', 'force_exit', {})
+        try:
+            if is_entered(self.substrate):
+                sudo(self.substrate, 'SafeMode', 'force_exit', {})
+        finally:
+            self._unpause_evm_calls()
+
+    def _unpause_evm_calls(self):
         paused = [
             (module, function) for module, function in EVM_CALLS
             if self.substrate.query('TxPause', 'PausedCalls', [(module, function)]).value is not None
@@ -160,7 +164,7 @@ class TestSafeMode(unittest.TestCase):
         # The eth RPC reports the pool's call-filter rejection as a generic
         # "unknown error", so check the tx never ran instead of the message.
         nonce = self.w3.eth.get_transaction_count(self.kp_eth['eth'])
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValueError):
             self._evm_transfer()
         self.assertEqual(self.w3.eth.get_transaction_count(self.kp_eth['eth']), nonce)
 
@@ -173,13 +177,11 @@ class TestSafeMode(unittest.TestCase):
         self._assert_evm_rejected()
 
         # sudo keeps working: move funds with a call users can no longer make
-        before = self.substrate.query('System', 'Account', [self.kp_dst.ss58_address])
         sudo(self.substrate, 'Balances', 'force_set_balance', {
             'who': self.kp_dst.ss58_address,
             'new_free': 7 * TOKEN_NUM_BASE_DEV,
         })
         after = self.substrate.query('System', 'Account', [self.kp_dst.ss58_address])
-        self.assertNotEqual(before['data']['free'], after['data']['free'])
         self.assertEqual(after['data']['free'].value, 7 * TOKEN_NUM_BASE_DEV)
 
         # the chain keeps producing blocks
@@ -192,13 +194,15 @@ class TestSafeMode(unittest.TestCase):
         self.assertFalse(is_entered(self.substrate))
         receipt = self._transfer()
         self.assertTrue(receipt.is_success, receipt.error_message)
-        self.assertIsNotNone(self._evm_transfer())
+        self.assertEqual(self._evm_transfer().status, 1)
 
     def test_tx_pause_stops_only_evm(self):
         sudo_batch(self.substrate, [
             ('TxPause', 'pause', {'full_name': (module, function)})
             for module, function in EVM_CALLS
         ])
+        for call in EVM_CALLS:
+            self.assertIsNotNone(self.substrate.query('TxPause', 'PausedCalls', [call]).value)
 
         self._assert_evm_rejected()
         receipt = self._transfer()
@@ -208,9 +212,11 @@ class TestSafeMode(unittest.TestCase):
             ('TxPause', 'unpause', {'ident': (module, function)})
             for module, function in EVM_CALLS
         ])
-        self.assertIsNotNone(self._evm_transfer())
+        self.assertEqual(self._evm_transfer().status, 1)
 
     def test_whitelisted_calls_cannot_be_paused(self):
+        # If this ever regresses, Sudo.sudo stays paused and nothing on the chain
+        # can unpause it: the rest of the suite fails and the network needs a reset.
         inner = self.substrate.compose_call('TxPause', 'pause', {'full_name': ('Sudo', 'sudo')})
         receipt = submit(self.substrate, KP_GLOBAL_SUDO, 'Sudo', 'sudo', {'call': inner.value})
         # Sudo.sudo itself succeeds; the inner TxPause.pause fails with Unpausable.
@@ -220,6 +226,7 @@ class TestSafeMode(unittest.TestCase):
 
     @unittest.skipUnless(UPGRADE_WASM_PATH, 'set SAFE_MODE_UPGRADE_WASM to run')
     def test_runtime_upgrade_during_safe_mode(self):
+        # Leaves the chain on the new spec_version for any test that runs after it.
         spec_before = self.substrate.get_block_runtime_version(
             self.substrate.get_chain_head())['specVersion']
         sudo(self.substrate, 'SafeMode', 'force_enter', {})
