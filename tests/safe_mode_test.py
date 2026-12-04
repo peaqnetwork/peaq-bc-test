@@ -1,0 +1,220 @@
+import os
+import time
+import unittest
+
+import pytest
+from substrateinterface import SubstrateInterface, Keypair
+from substrateinterface.exceptions import SubstrateRequestException
+from web3 import Web3
+
+from peaq.utils import ExtrinsicBatch, wait_for_n_blocks
+from substrateinterface.base import ExtrinsicReceipt
+from tools.constants import WS_URL, ETH_URL, KP_GLOBAL_SUDO, TOKEN_NUM_BASE_DEV
+from tools.constants import BLOCK_GENERATE_TIME
+from tools.monkey.monkey_reorg_batch import _backtrace_blocks_by_extrinsic
+from tools.peaq_eth_utils import get_eth_chain_id, get_eth_info, sign_and_submit_evm_transaction
+from tools.runtime_upgrade import upgrade as runtime_upgrade
+from tools.utils import batch_fund, exist_pallet
+
+# Optional: a wasm with a higher spec_version, used to prove a runtime upgrade
+# still goes through while safe mode is on. The test is skipped without it.
+UPGRADE_WASM_PATH = os.environ.get('SAFE_MODE_UPGRADE_WASM')
+
+EVM_CALLS = [
+    ('Ethereum', 'transact'),
+    ('EVM', 'call'),
+    ('EVM', 'create'),
+    ('EVM', 'create2'),
+    ('EVM', 'withdraw'),
+]
+SAFE_MODE_BLOCKS = 20
+
+
+def submit(substrate, kp, module, function, params):
+    # A plain extrinsic: ExtrinsicBatch wraps calls in Utility.batch_all, which safe mode filters.
+    call = substrate.compose_call(module, function, params)
+    extrinsic = substrate.create_signed_extrinsic(call=call, keypair=kp, era={'period': 64})
+    try:
+        return substrate.submit_extrinsic(extrinsic, wait_for_inclusion=True, wait_for_finalization=False)
+    except SubstrateRequestException as e:
+        # The tip can reorg on the test network; recover the receipt the same way
+        # monkey_reorg_batch does for ExtrinsicBatch. Pool rejections are re-raised.
+        if 'should retry' not in str(e):
+            raise
+        for _ in range(4):
+            wait_for_n_blocks(substrate, 4)
+            tx_identifier = _backtrace_blocks_by_extrinsic(substrate, extrinsic.extrinsic_hash.hex())
+            if tx_identifier:
+                receipt = ExtrinsicReceipt.create_from_extrinsic_identifier(substrate, tx_identifier)
+                receipt.retrieve_extrinsic()
+                return receipt
+        raise
+
+
+def sudo_result(receipt):
+    events = [e.value for e in receipt.triggered_events]
+    return [e for e in events if e['event_id'] == 'Sudid'][0]['attributes']['sudo_result']
+
+
+def module_error_name(substrate, result):
+    error = result['Err']['Module']
+    return substrate.metadata.get_module_error(
+        module_index=error['index'], error_index=int(error['error'][2:4], 16)).name
+
+
+def sudo(substrate, module, function, params):
+    inner = substrate.compose_call(module, function, params)
+    receipt = submit(substrate, KP_GLOBAL_SUDO, 'Sudo', 'sudo', {'call': inner.value})
+    assert receipt.is_success, f'sudo {module}.{function} failed: {receipt.error_message}'
+    assert 'Ok' in sudo_result(receipt), f'sudo {module}.{function}: {sudo_result(receipt)}'
+    return receipt
+
+
+def sudo_batch(substrate, calls):
+    batch = ExtrinsicBatch(substrate, KP_GLOBAL_SUDO)
+    for module, function, params in calls:
+        batch.compose_sudo_call(module, function, params)
+    receipt = batch.execute()
+    assert receipt.is_success, f'sudo batch failed: {receipt.error_message}'
+    return receipt
+
+
+def is_entered(substrate):
+    return substrate.query('SafeMode', 'EnteredUntil').value is not None
+
+
+def best_block(substrate):
+    return substrate.get_block_number(substrate.get_chain_head())
+
+
+@pytest.mark.substrate
+class TestSafeMode(unittest.TestCase):
+    def setUp(self):
+        self.substrate = SubstrateInterface(url=WS_URL)
+        if not exist_pallet(self.substrate, 'SafeMode'):
+            self.skipTest('SafeMode pallet is not in this runtime')
+        self.w3 = Web3(Web3.HTTPProvider(ETH_URL))
+        self.eth_chain_id = get_eth_chain_id(self.substrate)
+        self.kp_user = Keypair.create_from_mnemonic(Keypair.generate_mnemonic())
+        self.kp_dst = Keypair.create_from_mnemonic(Keypair.generate_mnemonic())
+        self.kp_eth = get_eth_info()
+        batch = ExtrinsicBatch(self.substrate, KP_GLOBAL_SUDO)
+        batch_fund(batch, self.kp_user, 100 * TOKEN_NUM_BASE_DEV)
+        batch_fund(batch, self.kp_eth['substrate'], 100 * TOKEN_NUM_BASE_DEV)
+        receipt = batch.execute()
+        self.assertTrue(receipt.is_success, receipt.error_message)
+
+    def tearDown(self):
+        # Never leave the chain in safe mode or with paused calls for later tests.
+        if is_entered(self.substrate):
+            sudo(self.substrate, 'SafeMode', 'force_exit', {})
+        paused = [
+            (module, function) for module, function in EVM_CALLS
+            if self.substrate.query('TxPause', 'PausedCalls', [(module, function)]).value is not None
+        ]
+        if paused:
+            sudo_batch(self.substrate, [
+                ('TxPause', 'unpause', {'ident': (module, function)})
+                for module, function in paused
+            ])
+
+    def _transfer(self):
+        return submit(self.substrate, self.kp_user, 'Balances', 'transfer_keep_alive', {
+            'dest': self.kp_dst.ss58_address,
+            'value': TOKEN_NUM_BASE_DEV,
+        })
+
+    def _evm_transfer(self):
+        tx = {
+            'from': self.kp_eth['eth'],
+            'to': Web3.to_checksum_address('0x' + '22' * 20),
+            'value': 1,
+            # sign_and_submit_evm_transaction appends to 'data' when it resends.
+            'data': '0x',
+            'gas': 25000,
+            'gasPrice': self.w3.eth.gas_price,
+            'nonce': self.w3.eth.get_transaction_count(self.kp_eth['eth']),
+            'chainId': self.eth_chain_id,
+        }
+        return sign_and_submit_evm_transaction(tx, self.w3, self.kp_eth['kp'])
+
+    def _assert_transfer_rejected(self):
+        with self.assertRaises(SubstrateRequestException) as ctx:
+            self._transfer()
+        self.assertIn('Transaction call is not expected', str(ctx.exception))
+
+    def _assert_evm_rejected(self):
+        # The eth RPC reports the pool's call-filter rejection as a generic
+        # "unknown error", so check the tx never ran instead of the message.
+        nonce = self.w3.eth.get_transaction_count(self.kp_eth['eth'])
+        with self.assertRaises(Exception):
+            self._evm_transfer()
+        self.assertEqual(self.w3.eth.get_transaction_count(self.kp_eth['eth']), nonce)
+
+    def test_safe_mode_stops_users_but_not_sudo(self):
+        sudo(self.substrate, 'SafeMode', 'force_enter', {})
+        self.assertTrue(is_entered(self.substrate))
+
+        start = best_block(self.substrate)
+        self._assert_transfer_rejected()
+        self._assert_evm_rejected()
+
+        # sudo keeps working: move funds with a call users can no longer make
+        before = self.substrate.query('System', 'Account', [self.kp_dst.ss58_address])
+        sudo(self.substrate, 'Balances', 'force_set_balance', {
+            'who': self.kp_dst.ss58_address,
+            'new_free': 7 * TOKEN_NUM_BASE_DEV,
+        })
+        after = self.substrate.query('System', 'Account', [self.kp_dst.ss58_address])
+        self.assertNotEqual(before['data']['free'], after['data']['free'])
+        self.assertEqual(after['data']['free'].value, 7 * TOKEN_NUM_BASE_DEV)
+
+        # the chain keeps producing blocks
+        deadline = time.time() + SAFE_MODE_BLOCKS * BLOCK_GENERATE_TIME * 3
+        while best_block(self.substrate) < start + SAFE_MODE_BLOCKS and time.time() < deadline:
+            time.sleep(BLOCK_GENERATE_TIME)
+        self.assertGreaterEqual(best_block(self.substrate), start + SAFE_MODE_BLOCKS)
+
+        sudo(self.substrate, 'SafeMode', 'force_exit', {})
+        self.assertFalse(is_entered(self.substrate))
+        receipt = self._transfer()
+        self.assertTrue(receipt.is_success, receipt.error_message)
+        self.assertIsNotNone(self._evm_transfer())
+
+    def test_tx_pause_stops_only_evm(self):
+        sudo_batch(self.substrate, [
+            ('TxPause', 'pause', {'full_name': (module, function)})
+            for module, function in EVM_CALLS
+        ])
+
+        self._assert_evm_rejected()
+        receipt = self._transfer()
+        self.assertTrue(receipt.is_success, receipt.error_message)
+
+        sudo_batch(self.substrate, [
+            ('TxPause', 'unpause', {'ident': (module, function)})
+            for module, function in EVM_CALLS
+        ])
+        self.assertIsNotNone(self._evm_transfer())
+
+    def test_whitelisted_calls_cannot_be_paused(self):
+        inner = self.substrate.compose_call('TxPause', 'pause', {'full_name': ('Sudo', 'sudo')})
+        receipt = submit(self.substrate, KP_GLOBAL_SUDO, 'Sudo', 'sudo', {'call': inner.value})
+        # Sudo.sudo itself succeeds; the inner TxPause.pause fails with Unpausable.
+        self.assertEqual(module_error_name(self.substrate, sudo_result(receipt)), 'Unpausable')
+        self.assertIsNone(
+            self.substrate.query('TxPause', 'PausedCalls', [('Sudo', 'sudo')]).value)
+
+    @unittest.skipUnless(UPGRADE_WASM_PATH, 'set SAFE_MODE_UPGRADE_WASM to run')
+    def test_runtime_upgrade_during_safe_mode(self):
+        spec_before = self.substrate.get_block_runtime_version(
+            self.substrate.get_chain_head())['specVersion']
+        sudo(self.substrate, 'SafeMode', 'force_enter', {})
+
+        runtime_upgrade(UPGRADE_WASM_PATH)
+
+        substrate = SubstrateInterface(url=WS_URL)
+        spec_after = substrate.get_block_runtime_version(
+            substrate.get_chain_head())['specVersion']
+        self.assertGreater(spec_after, spec_before)
+        self.assertTrue(is_entered(substrate))
