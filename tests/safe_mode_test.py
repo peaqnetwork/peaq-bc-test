@@ -9,11 +9,13 @@ from web3 import Web3
 
 from peaq.utils import ExtrinsicBatch, wait_for_n_blocks
 from substrateinterface.base import ExtrinsicReceipt
+from substrateinterface.utils.hasher import blake2_256
 from tools.constants import WS_URL, ETH_URL, KP_GLOBAL_SUDO, TOKEN_NUM_BASE_DEV
 from tools.constants import BLOCK_GENERATE_TIME
 from tools.monkey.monkey_reorg_batch import _backtrace_blocks_by_extrinsic
 from tools.peaq_eth_utils import get_eth_chain_id, get_eth_info, sign_and_submit_evm_transaction
-from tools.runtime_upgrade import upgrade as runtime_upgrade
+from tools.constants import UPGRADE_TIMEOUT, UPGRADE_WAIT_BLOCKS
+from tools.runtime_upgrade import wait_relay_upgrade_block
 from tools.utils import batch_fund, exist_pallet
 
 # Optional: a wasm with a higher spec_version, used to prove a runtime upgrade
@@ -77,6 +79,17 @@ def sudo_batch(substrate, calls):
     receipt = batch.execute()
     assert receipt.is_success, f'sudo batch failed: {receipt.error_message}'
     return receipt
+
+
+def upgrade_runtime(substrate, wasm_path):
+    # The calls of tools.runtime_upgrade.send_upgrade_call, sent one at a time
+    # because its ExtrinsicBatch (Utility.batch_all) is filtered in safe mode.
+    with open(wasm_path, 'rb') as f:
+        code = f.read()
+    sudo(substrate, 'System', 'authorize_upgrade', {'code_hash': f'0x{blake2_256(code).hex()}'})
+    sudo(substrate, 'System', 'apply_authorized_upgrade', {'code': code})
+    wait_relay_upgrade_block()
+    wait_for_n_blocks(substrate, UPGRADE_WAIT_BLOCKS, UPGRADE_TIMEOUT)
 
 
 def is_entered(substrate):
@@ -211,7 +224,7 @@ class TestSafeMode(unittest.TestCase):
             self.substrate.get_chain_head())['specVersion']
         sudo(self.substrate, 'SafeMode', 'force_enter', {})
 
-        runtime_upgrade(UPGRADE_WASM_PATH)
+        upgrade_runtime(self.substrate, UPGRADE_WASM_PATH)
 
         substrate = SubstrateInterface(url=WS_URL)
         spec_after = substrate.get_block_runtime_version(
