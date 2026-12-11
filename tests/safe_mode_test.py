@@ -29,6 +29,8 @@ EVM_CALLS = [
     ('EVM', 'withdraw'),
 ]
 SAFE_MODE_BLOCKS = 20
+# SafeModePauseListEnterDuration: how long an entry by a pause list account lasts.
+PAUSE_LIST_ENTER_BLOCKS = 1200
 
 
 def submit(substrate, kp, module, function, params):
@@ -195,6 +197,48 @@ class TestSafeMode(unittest.TestCase):
         receipt = self._transfer()
         self.assertTrue(receipt.is_success, receipt.error_message)
         self.assertEqual(self._evm_transfer().status, 1)
+
+    def test_pause_list_account_can_only_enter(self):
+        if not exist_pallet(self.substrate, 'SafeModePauseList'):
+            self.skipTest('SafeModePauseList pallet is not in this runtime')
+        user = self.kp_user.ss58_address
+        self.assertNotIn(user, self._pause_list())
+        # Registered before add_member: its submit can raise and the tx still land later.
+        self.addCleanup(self._remove_from_pause_list, user)
+        sudo(self.substrate, 'SafeModePauseList', 'add_member', {'who': user})
+
+        receipt = submit(self.substrate, self.kp_user, 'SafeMode', 'force_enter', {})
+        self.assertTrue(receipt.is_success, receipt.error_message)
+        until = self.substrate.query('SafeMode', 'EnteredUntil').value
+        self.assertEqual(
+            until, self.substrate.get_block_number(receipt.block_hash) + PAUSE_LIST_ENTER_BLOCKS)
+        self._assert_transfer_rejected()
+
+        # The list gives no other right.
+        for function in ('force_extend', 'force_exit'):
+            self._assert_pause_list_cannot(function, until)
+
+    def _pause_list(self):
+        return self.substrate.query('SafeModePauseList', 'Members').value
+
+    def _remove_from_pause_list(self, user):
+        # Root manages the list during the pause too; tearDown has already ended the pause.
+        if user in self._pause_list():
+            sudo(self.substrate, 'SafeModePauseList', 'remove_member', {'who': user})
+
+    def _assert_pause_list_cannot(self, function, until):
+        try:
+            receipt = submit(self.substrate, self.kp_user, 'SafeMode', function, {})
+        except SubstrateRequestException as e:
+            # Refused by the pool, or lost to a tip reorg: it did not run either way,
+            # and the state check below catches a late inclusion that did.
+            self.assertTrue(any(s in str(e) for s in (
+                'not included', 'Transaction call is not expected', 'Invalid Transaction')), str(e))
+        else:
+            self.assertFalse(receipt.is_success, f'a pause list account could {function}')
+            self.assertEqual(receipt.error_message['name'], 'BadOrigin')
+        wait_for_n_blocks(self.substrate, 2)
+        self.assertEqual(self.substrate.query('SafeMode', 'EnteredUntil').value, until)
 
     def test_tx_pause_stops_only_evm(self):
         sudo_batch(self.substrate, [
