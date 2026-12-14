@@ -29,6 +29,8 @@ EVM_CALLS = [
     ('EVM', 'withdraw'),
 ]
 SAFE_MODE_BLOCKS = 20
+# Finalized trails the best block by a few blocks on the local network.
+FINALITY_LAG_BLOCKS = 10
 # SafeModePauseListEnterDuration: how long an entry by a pause list account lasts.
 PAUSE_LIST_ENTER_BLOCKS = 1200
 
@@ -99,6 +101,10 @@ def is_entered(substrate):
 
 def best_block(substrate):
     return substrate.get_block_number(substrate.get_chain_head())
+
+
+def finalized_block(substrate):
+    return substrate.get_block_number(substrate.get_chain_finalised_head())
 
 
 @pytest.mark.substrate
@@ -186,11 +192,11 @@ class TestSafeMode(unittest.TestCase):
         after = self.substrate.query('System', 'Account', [self.kp_dst.ss58_address])
         self.assertEqual(after['data']['free'].value, 7 * TOKEN_NUM_BASE_DEV)
 
-        # the chain keeps producing blocks
-        deadline = time.time() + SAFE_MODE_BLOCKS * BLOCK_GENERATE_TIME * 3
-        while best_block(self.substrate) < start + SAFE_MODE_BLOCKS and time.time() < deadline:
+        # the chain keeps producing blocks and the relay chain keeps finalizing them
+        deadline = time.time() + (SAFE_MODE_BLOCKS + FINALITY_LAG_BLOCKS) * BLOCK_GENERATE_TIME * 3
+        while finalized_block(self.substrate) < start + SAFE_MODE_BLOCKS and time.time() < deadline:
             time.sleep(BLOCK_GENERATE_TIME)
-        self.assertGreaterEqual(best_block(self.substrate), start + SAFE_MODE_BLOCKS)
+        self.assertGreaterEqual(finalized_block(self.substrate), start + SAFE_MODE_BLOCKS)
 
         sudo(self.substrate, 'SafeMode', 'force_exit', {})
         self.assertFalse(is_entered(self.substrate))
