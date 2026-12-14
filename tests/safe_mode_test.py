@@ -39,16 +39,13 @@ def submit(substrate, kp, module, function, params):
     # A plain extrinsic: ExtrinsicBatch wraps calls in Utility.batch_all, which safe mode filters.
     call = substrate.compose_call(module, function, params)
     extrinsic = substrate.create_signed_extrinsic(call=call, keypair=kp, era={'period': 64})
-    return submit_extrinsic(substrate, extrinsic)
-
-
-def submit_extrinsic(substrate, extrinsic):
     try:
         return substrate.submit_extrinsic(extrinsic, wait_for_inclusion=True, wait_for_finalization=False)
     except SubstrateRequestException as e:
-        # The tip can reorg on the test network; recover the receipt the same way
+        # The tip can reorg on the test network, and a transaction can land later than the
+        # patched submit_extrinsic waits for; recover the receipt the same way
         # monkey_reorg_batch does for ExtrinsicBatch. Pool rejections are re-raised.
-        if 'should retry' not in str(e):
+        if 'should retry' not in str(e) and 'is not included in the block' not in str(e):
             raise
         for _ in range(4):
             wait_for_n_blocks(substrate, 4)
@@ -96,17 +93,28 @@ def upgrade_runtime(substrate, wasm_path):
     sudo(substrate, 'System', 'authorize_upgrade', {'code_hash': f'0x{blake2_256(code).hex()}'})
     # Anyone may apply an authorised upgrade, so send it unsigned: the pool has to accept it
     # while safe mode is on, not only when it comes wrapped in sudo.
-    # Raw RPC: the fee bookkeeping that tests/substrate_utils.py patches into submit_extrinsic
-    # cannot price an unsigned extrinsic.
     call = substrate.compose_call('System', 'apply_authorized_upgrade', {'code': code})
-    extrinsic = substrate.create_unsigned_extrinsic(call)
-    accepted = substrate.rpc_request('author_submitExtrinsic', [str(extrinsic.data)])
-    assert accepted['result'] == f'0x{extrinsic.extrinsic_hash.hex()}', accepted
+    submit_raw(substrate, substrate.create_unsigned_extrinsic(call))
     # Applying it clears the authorisation.
-    while substrate.query('System', 'AuthorizedUpgrade').value is not None:
-        wait_for_n_blocks(substrate, 1)
+    wait_until(substrate, lambda: substrate.query('System', 'AuthorizedUpgrade').value is None,
+               FINALITY_LAG_BLOCKS)
     wait_relay_upgrade_block()
     wait_for_n_blocks(substrate, UPGRADE_WAIT_BLOCKS, UPGRADE_TIMEOUT)
+
+
+def submit_raw(substrate, extrinsic):
+    # Without waiting for a block: the fee bookkeeping that tests/substrate_utils.py patches into
+    # submit_extrinsic needs an included, signed extrinsic. A pool rejection raises.
+    accepted = substrate.rpc_request('author_submitExtrinsic', [str(extrinsic.data)])
+    assert accepted['result'] == f'0x{extrinsic.extrinsic_hash.hex()}', accepted
+
+
+def wait_until(substrate, condition, blocks):
+    # Block by block, failing after about `blocks` blocks so a stuck chain cannot hang the run.
+    deadline = time.time() + blocks * BLOCK_GENERATE_TIME * 3
+    while not condition():
+        assert time.time() < deadline, f'still waiting after about {blocks} blocks'
+        wait_for_n_blocks(substrate, 1)
 
 
 def is_entered(substrate):
@@ -156,6 +164,9 @@ class TestSafeMode(unittest.TestCase):
                 ('TxPause', 'unpause', {'ident': (module, function)})
                 for module, function in paused
             ])
+
+    def _free(self, kp):
+        return self.substrate.query('System', 'Account', [kp.ss58_address]).value['data']['free']
 
     def _transfer(self):
         return submit(self.substrate, self.kp_user, 'Balances', 'transfer_keep_alive', {
@@ -300,8 +311,8 @@ class TestSafeMode(unittest.TestCase):
         self._assert_transfer_rejected()
 
         # It holds through block `until` and ends at the start of the next one.
-        while best_block(self.substrate) <= until + 1:
-            wait_for_n_blocks(self.substrate, 1)
+        wait_until(self.substrate, lambda: best_block(self.substrate) > until + 1,
+                   SAFE_MODE_BLOCKS + FINALITY_LAG_BLOCKS)
         self.assertFalse(is_entered(self.substrate))
         events = self.substrate.get_events(self.substrate.get_block_hash(until + 1))
         exits = [e.value['attributes'] for e in events
@@ -320,33 +331,51 @@ class TestSafeMode(unittest.TestCase):
         })
         waiting = self.substrate.create_signed_extrinsic(
             call=call, keypair=self.kp_user, era={'period': 64}, nonce=nonce + 1)
-        # The pool accepted it (an error would raise). author_pendingExtrinsics lists only ready
-        # transactions, so it cannot show this one.
-        accepted = self.substrate.rpc_request('author_submitExtrinsic', [str(waiting.data)])
-        self.assertEqual(accepted['result'], f'0x{waiting.extrinsic_hash.hex()}')
+        # author_pendingExtrinsics lists only ready transactions, so it cannot show this one.
+        submit_raw(self.substrate, waiting)
 
         entered = sudo(self.substrate, 'SafeMode', 'force_enter', {})
         # Only on a finalized entry: if a tip reorg dropped it, the transfer would run unpaused.
-        while finalized_block(self.substrate) < self.substrate.get_block_number(entered.block_hash):
-            wait_for_n_blocks(self.substrate, 1)
+        entered_at = self.substrate.get_block_number(entered.block_hash)
+        wait_until(self.substrate, lambda: finalized_block(self.substrate) >= entered_at,
+                   FINALITY_LAG_BLOCKS * 2)
         self.assertTrue(is_entered(self.substrate))
         # System is excepted, so a remark takes `nonce` and the transfer can go next.
         receipt = submit(self.substrate, self.kp_user, 'System', 'remark', {'remark': '0x00'})
         self.assertTrue(receipt.is_success, receipt.error_message)
 
-        # Long enough for the pool to drop the transfer or a block to include it, and short of
-        # the 10 blocks _backtrace_blocks_by_extrinsic looks back.
+        remark_at = self.substrate.get_block_number(receipt.block_hash)
+
         wait_for_n_blocks(self.substrate, 5)
         self.assertTrue(is_entered(self.substrate))
-        self.assertEqual(
-            self.substrate.query('System', 'Account', [self.kp_dst.ss58_address]).value['data']['free'],
-            0)
-        # Either it never made it into a block, or it did and the call filter refused it.
-        tx_identifier = _backtrace_blocks_by_extrinsic(self.substrate, waiting.extrinsic_hash.hex())
-        if tx_identifier:
-            included = ExtrinsicReceipt.create_from_extrinsic_identifier(self.substrate, tx_identifier)
+        self.assertEqual(self._free(self.kp_dst), 0)
+        # Both happen on this network: a block includes it and the call filter refuses it at
+        # dispatch (fee paid, nonce used), or the pool drops it.
+        included = self._find_receipt(waiting, remark_at)
+        if included:
             self.assertFalse(included.is_success)
             self.assertEqual(included.error_message['name'], 'CallFiltered')
+            return
+
+        # Dropped: only the remark used a nonce. Control: the same transfer with the same nonce
+        # goes through once safe mode is off, so safe mode held it back, not a lost transaction.
+        # A new mortality gives it a new hash; the pool bans the hash of what it dropped.
+        self.assertEqual(self.substrate.query('System', 'Account', [user]).value['nonce'], nonce + 1)
+        sudo(self.substrate, 'SafeMode', 'force_exit', {})
+        retry = self.substrate.create_signed_extrinsic(
+            call=call, keypair=self.kp_user, era={'period': 128}, nonce=nonce + 1)
+        submit_raw(self.substrate, retry)
+        wait_until(self.substrate, lambda: self._free(self.kp_dst) == TOKEN_NUM_BASE_DEV,
+                   FINALITY_LAG_BLOCKS)
+
+    def _find_receipt(self, extrinsic, from_block):
+        for number in range(from_block, best_block(self.substrate) + 1):
+            extrinsics = self.substrate.get_block(self.substrate.get_block_hash(number))['extrinsics']
+            for index, candidate in enumerate(extrinsics):
+                if candidate.extrinsic_hash == extrinsic.extrinsic_hash:
+                    return ExtrinsicReceipt.create_from_extrinsic_identifier(
+                        self.substrate, f'{number}-{index}')
+        return None
 
     @unittest.skipUnless(UPGRADE_WASM_PATH, 'set SAFE_MODE_UPGRADE_WASM to run')
     def test_runtime_upgrade_during_safe_mode(self):
