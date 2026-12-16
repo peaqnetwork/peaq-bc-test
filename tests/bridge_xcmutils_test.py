@@ -231,7 +231,8 @@ class TestBridgeXCMUtils(unittest.TestCase):
 
         encoded_calldata = self._compose_xcm_send_message(kp_dst).encode().data
 
-        # Use the pallet send to send it
+        # Only Root may send XCM, so xcmSend from an EVM account reverts and nothing reaches the sibling.
+        # The gas is set so the call is submitted instead of failing at gas estimation.
         kp_sign = self.kp_eth['kp']
         contract = get_contract(self.w3, XCMUTILS_ADDRESS, ABI_FILE)
         nonce = self.w3.eth.get_transaction_count(kp_sign.ss58_address)
@@ -240,14 +241,18 @@ class TestBridgeXCMUtils(unittest.TestCase):
             ).build_transaction({
                 'from': kp_sign.ss58_address,
                 'nonce': nonce,
+                'gas': GAS_LIMIT,
                 'chainId': self.eth_chain_id
             })
 
         evm_receipt = sign_and_submit_evm_transaction(tx, self.w3, kp_sign)
-        self.assertEqual(evm_receipt['status'], 1, f'Error: {evm_receipt}: {evm_receipt["status"]}')
+        self.assertEqual(evm_receipt['status'], 0, f'xcmSend should revert: {evm_receipt}')
+        # Running out of gas would also revert; a refused origin stops well before the limit
+        self.assertLess(evm_receipt['gasUsed'], GAS_LIMIT, f'xcmSend ran out of gas: {evm_receipt}')
 
+        # The status check above is the real guard: a message that was sent would land a few blocks later
         new_balance = get_account_balance(self.si_aca, kp_dst.ss58_address)
-        self.assertGreater(new_balance, orig_balance, f'Error: {new_balance}, dst: {kp_dst.ss58_address}')
+        self.assertEqual(new_balance, orig_balance, f'Error: {new_balance}, dst: {kp_dst.ss58_address}')
 
     @pytest.mark.xcm
     def test_get_units_per_second(self):
