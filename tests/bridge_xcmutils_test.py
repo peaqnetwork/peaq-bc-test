@@ -199,22 +199,28 @@ class TestBridgeXCMUtils(unittest.TestCase):
         kp_dst = Keypair.create_from_mnemonic(Keypair.generate_mnemonic())
         encoded_calldata = self._compose_xcm_execute_message(kp_dst).encode().data
 
+        # Signed origins may not execute XCM (XcmExecuteFilter = Nothing), so xcmExecute from an EVM account
+        # reverts with PolkadotXcm's Filtered error and nothing is deposited.
         kp_sign = self.kp_eth['kp']
         contract = get_contract(self.w3, XCMUTILS_ADDRESS, ABI_FILE)
-        nonce = self.w3.eth.get_transaction_count(kp_sign.ss58_address)
-        tx = contract.functions.xcmExecute(
-            encoded_calldata, 20000000000,
-            ).build_transaction({
-                'from': kp_sign.ss58_address,
-                'nonce': nonce,
-                'chainId': self.eth_chain_id
-            })
+        call = contract.functions.xcmExecute(encoded_calldata, 20000000000)
+        with self.assertRaises(ValueError) as ctx:
+            call.call({'from': kp_sign.ss58_address})
+        self.assertIn('Filtered', str(ctx.exception))
 
+        # The gas is set so the call is submitted instead of failing at gas estimation.
+        nonce = self.w3.eth.get_transaction_count(kp_sign.ss58_address)
+        tx = call.build_transaction({
+            'from': kp_sign.ss58_address,
+            'nonce': nonce,
+            'gas': GAS_LIMIT,
+            'chainId': self.eth_chain_id
+        })
         evm_receipt = sign_and_submit_evm_transaction(tx, self.w3, kp_sign)
-        self.assertEqual(evm_receipt['status'], 1, f'Error: {evm_receipt}: {evm_receipt["status"]}')
+        self.assertEqual(evm_receipt['status'], 0, f'xcmExecute should revert: {evm_receipt}')
 
         balance = get_account_balance(self.si_peaq, kp_dst.ss58_address)
-        self.assertNotEqual(balance, 0, f'Error: {balance}')
+        self.assertEqual(balance, 0, f'Error: {balance}')
 
     @pytest.mark.xcm
     def test_xcm_send(self):
