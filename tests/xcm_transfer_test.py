@@ -36,6 +36,9 @@ TEST_TOKEN_NUM = 100 * 10 ** 18
 INIT_TOKEN_NUM = 1000 * 10 ** 18
 # For avoid exhaust tokens
 REMAIN_TOKEN_NUM = 10000
+# A transfer to the relay chain also pays a delivery fee in the relay token, taken from the sender
+# on top of the amount, so the sender keeps more than the fee behind.
+RELAY_DELIVERY_FEE_RESERVE = 10 ** 12
 KP_CHARLIE = Keypair.create_from_uri('//Charlie')
 
 XCM_VER = 'V4'  # So far not tested with V2!
@@ -324,7 +327,7 @@ class TestXCMTransfer(unittest.TestCase):
 
     def wait_for_account_change(self, substrate, kp_dst, block_num, prev_token):
         return wait_for_account_asset_change_wrap(
-            self.si_peaq, kp_dst.ss58_address, None, prev_token, block_num, get_balance_account_from_pallet_balance)
+            substrate, kp_dst.ss58_address, None, prev_token, block_num, get_balance_account_from_pallet_balance)
 
     @pytest.mark.xcm
     def test_from_relay_to_peaq(self):
@@ -357,10 +360,15 @@ class TestXCMTransfer(unittest.TestCase):
         prev_balance = get_account_balance(self.si_relay, kp_remote_src.ss58_address)
 
         relay_block_num = self.si_relay.get_block_number(None)
-        token = now_token - REMAIN_TOKEN_NUM
+        token = now_token - RELAY_DELIVERY_FEE_RESERVE
         receipt = send_token_from_peaq_to_relay(
             self.si_peaq, kp_self_dst, kp_remote_src, RELAY_ASSET_ID['peaq'], token)
         self.assertTrue(receipt.is_success, f'Failed to send token from peaq to relay chain: {receipt.error_message}')
+
+        # The delivery fee comes out of what was kept behind
+        left = get_tokens_account_from_pallet_assets(self.si_peaq, kp_self_dst.ss58_address, RELAY_ASSET_ID['peaq'])
+        self.assertLess(left, RELAY_DELIVERY_FEE_RESERVE, f'No delivery fee was charged: {left} left')
+        self.assertGreater(left, 0, f'The delivery fee took everything kept behind: {left} left')
 
         now_balance = self.wait_for_account_change(self.si_relay, kp_remote_src, relay_block_num, prev_balance)
         self.assertGreater(
