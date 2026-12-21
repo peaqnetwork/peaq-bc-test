@@ -327,7 +327,7 @@ class TestXCMTransfer(unittest.TestCase):
 
     def wait_for_account_change(self, substrate, kp_dst, block_num, prev_token):
         return wait_for_account_asset_change_wrap(
-            self.si_peaq, kp_dst.ss58_address, None, prev_token, block_num, get_balance_account_from_pallet_balance)
+            substrate, kp_dst.ss58_address, None, prev_token, block_num, get_balance_account_from_pallet_balance)
 
     @pytest.mark.xcm
     def test_from_relay_to_peaq(self):
