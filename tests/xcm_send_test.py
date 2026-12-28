@@ -1,3 +1,4 @@
+import time
 import unittest
 from tests.utils_func import restart_parachain_and_runtime_upgrade
 from tools.constants import WS_URL, ACA_WS_URL
@@ -64,6 +65,29 @@ class TestXCMSend(unittest.TestCase):
         # A fresh connection reads the chain's ss58 format only once the runtime is loaded
         self.si_aca.init_runtime()
         return Keypair(public_key=pub, ss58_format=self.si_aca.ss58_format).ss58_address
+
+    # receipt.is_success only covers the outer sudo call, so check that the send itself emitted Sent
+    def _sent_message_id(self, receipt):
+        sent = [e.value['event']['attributes'] for e in receipt.triggered_events
+                if e.value['event']['module_id'] == 'PolkadotXcm' and e.value['event']['event_id'] == 'Sent']
+        self.assertEqual(len(sent), 1, f'PolkadotXcm.Sent not emitted: {receipt.triggered_events}')
+        return sent[0]['message_id']
+
+    # Wait for the sibling's MessageQueue result for this message; its id is the topic peaq set on send
+    def _wait_for_sibling_message_queue_event(self, message_id, block_idx_prev, timeout=60):
+        deadline = time.monotonic() + timeout
+        while True:
+            head = self.si_aca.get_block_number(None)
+            for block_idx in range(block_idx_prev + 1, head + 1):
+                for e in self.si_aca.get_events(self.si_aca.get_block_hash(block_idx)):
+                    v = e.value
+                    if v['module_id'] == 'MessageQueue' and v['event_id'] in ('Processed', 'ProcessingFailed') \
+                            and v['attributes'].get('id') == message_id:
+                        return v
+            block_idx_prev = head
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(2)
 
     def aca_fund(self, substrate, kp_sudo, ss58_addr, new_free):
         batch = ExtrinsicBatch(substrate, kp_sudo)
@@ -313,6 +337,7 @@ class TestXCMSend(unittest.TestCase):
         self.assertEqual(did, None, f'Error: {did}')
 
         did_call = self._compose_random_did_create(self.si_aca, kp_dst, did_name)
+        sibling_block_idx = self.si_aca.get_block_number(None)
         # Use the pallet send to send it
         batch = ExtrinsicBatch(self.si_peaq, KP_GLOBAL_SUDO)
         batch.compose_sudo_call(
@@ -324,6 +349,14 @@ class TestXCMSend(unittest.TestCase):
         )
         receipt = batch.execute()
         self.assertTrue(receipt.is_success, f'Failed to send xcm: {receipt.error_message}')
+        message_id = self._sent_message_id(receipt)
+
+        # The sibling must receive the message and reject it before the DID and balance checks mean anything
+        result = self._wait_for_sibling_message_queue_event(message_id, sibling_block_idx)
+        self.assertIsNotNone(result, f'Message {message_id} never reached the sibling')
+        # Processed with success false means fees were bought and the DID call was filtered, not a barrier rejection
+        self.assertEqual(result['event_id'], 'Processed', f'The sibling did not execute the message: {result}')
+        self.assertFalse(result['attributes']['success'], f'The sibling should reject the DID call: {result}')
 
         # Currently, the peaq did didn't add into the safecallfilter
         # The did read will fail
