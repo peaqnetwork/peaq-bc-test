@@ -30,20 +30,18 @@ def get_contract(w3, address, file_name):
 
 
 def call_eth_transfer_a_lot(substrate, kp_src, eth_src, eth_dst):
+    """Funds the EVM address eth_dst from kp_src.
+
+    The runtime refuses EVM.call from signed origins, so this transfers to the account
+    that eth_dst maps to. eth_src is no longer used; the parameter stays so callers keep working.
+    """
     batch = ExtrinsicBatch(substrate, kp_src)
     batch.compose_call(
-        'EVM',
-        'call',
+        'Balances',
+        'transfer_keep_alive',
         {
-            'source': eth_src,
-            'target': eth_dst,
-            'input': '0x',
+            'dest': calculate_evm_account(eth_dst),
             'value': int('0xfffffffffffffffff', 16),
-            'gas_limit': GAS_LIMIT,
-            'max_fee_per_gas': 21000 * 10 ** 9,
-            'max_priority_fee_per_gas': 1 * 10 ** 9,
-            'nonce': None,
-            'access_list': []
         })
     return batch.execute()
 
